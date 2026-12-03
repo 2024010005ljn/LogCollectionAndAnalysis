@@ -318,17 +318,15 @@ resolvectl query --type=A mirrors.tuna.tsinghua.edu.cn
 | :--- | :--- |
 | 默认路由网卡名（`dev` 后的名称） |ens33|
 | 默认网关 IP（`via` 后的地址） |192.168.165.2|
-| `/etc/resolv.conf` 链接目标与 `nameserver` 值 |软链接指向 `../run/systemd/resolve/stub-resolv.conf`；nameserver：`127.0.0.53`|
+| `/etc/resolv.conf` 链接目标与 `nameserver` 值 |软链接指向 `../run/systemd/resolve/stub-resolv.conf`；`nameserver 127.0.0.53`|
 | 故障前 `resolvectl status` 中默认网卡的正常 `DNS Servers` |223.5.5.5|
-| `ping -c 2 223.5.5.5` 丢包率与结果 |0% 丢包，2 包发送、2 包接收，连通正常|
-| 故障前 `mirrors.tuna.tsinghua.edu.cn` 解析出的 IPv4 地址 |101.6.15.130|
+| `ping -c 2 223.5.5.5` 丢包率与结果 |2 包发送、2 包接收，0% 丢包（time 1001ms），连通正常|
+| 故障前 `mirrors.tuna.tsinghua.edu.cn` 解析出的 IPv4 地址 |101.6.15.130（CNAME 到 `bfdmirrors.s.tuna.tsinghua.edu.cn`，`-- Information acquired via protocol DNS in 67.6ms`）|
 
 **问题 1**：`/etc/resolv.conf` 里的 `nameserver 127.0.0.53` 起什么作用？为什么排查上游 DNS 配置时不能只看 `/etc/resolv.conf`，而要用 `resolvectl status`？
 
-> 答：`127.0.0.53` 是 **systemd-resolved 本地 Stub DNS 解析器** 的监听地址，本机所有程序的 DNS 请求先发给这个本地代理，再由它转发给上游 DNS 服务器。
-不能只看 `/etc/resolv.conf` 的原因：
-`resolv.conf` 里面永远只写 `127.0.0.53`，它只代表本地存根解析器地址，**看不到真正上游 DNS**；
-`resolvctl status` 才可以查看每个网卡单独配置的上游 DNS 服务器、DNS 作用域、路由绑定等真实上游配置，所以排查上游 DNS 故障必须用 `resolvctl status`。
+> 答：`127.0.0.53` 是 **systemd-resolved 本地 Stub DNS 解析器（存根解析器）** 在本机回环地址上的监听入口。本机所有程序的 DNS 请求先按 `/etc/resolv.conf` 发给这个本地代理，再由它按网卡规则转发给真正的上游 DNS 服务器，并把结果转回给程序；它自身不做全网递归查询，只保留短期缓存。
+不能只看 `/etc/resolv.conf` 的原因：`/etc/resolv.conf` 是符号链接，内容始终固定写着 `nameserver 127.0.0.53`，它只代表本地存根入口，无论后台上游 DNS 是正常的 `223.5.5.5` 还是故障的 `203.0.113.1`，这个文件都不变，**看不到真正上游 DNS**。本实验故障前后 `cat /etc/resolv.conf` 的输出完全一致就是证明。只有 `resolvectl status` 才能看到每张网卡当前真正使用的 `Current DNS Server` / `DNS Servers`、`DNS Domain` 等上游配置，所以排查上游 DNS 故障必须用 `resolvectl status`。
 
 **阶段小结**：基线检查说明虚拟机当前的路由转发和域名解析都正常。接下来进入任务一，运行 `setup.sh` 制造 DNS 故障，并通过分层测试看看哪些测试还通、哪些测试会失败。
 
@@ -448,13 +446,13 @@ timeout 10 curl -I http://223.5.5.5; echo "exit=$?"
 
 | 测试项 | 执行命令 | 实测关键输出与 `exit=` 退出码 | 这一步说明的结论 |
 | :--- | :--- | :--- | :--- |
-| 实验起点 | `echo "$START"` |2026-12-03 08:26:39| 记录本次故障实验的开始时间 |
-| 配置核对 | `resolvectl status` |Current DNS Server: 203.0.113.1| 确认当前上游 DNS 已变成 `203.0.113.1` |
-| IP 连通层 | `ping -c 2 223.5.5.5` |收到 2 个包，0% 丢包，网络时延正常，exit=0| （填写底层 IP 路由与转发是否正常） |
-| 解析层 1 | `resolvectl query` |查询超时，无解析结果，exit=124| （填写 `systemd-resolved` 查询结果） |
-| 解析层 2 | `getent hosts` |无返回 IP 记录，exit=124| （填写系统标准解析接口结果） |
-| 应用层 1 | `curl -I http://mirrors.tuna.tsinghua.edu.cn` |`curl: (6) Could not resolve host: mirrors.tuna.tsinghua.edu.cn`，`exit=6`| （填写按域名访问失败停在哪一步） |
-| 应用层 2 | `curl -I http://223.5.5.5` |返回 `HTTP/1.1 404 Not Found`，`exit=0`| （填写直接按 IP 访问是否绕过了 DNS） |
+| 实验起点 | `echo "$START"` |2026-12-03 22:06:03| 记录本次故障实验的开始时间 |
+| 配置核对 | `resolvectl status` |Global 与 Link 2 (ens33) 都显示 `Current DNS Server: 203.0.113.1`、`DNS Servers: 203.0.113.1`，网卡段带 `DNS Domain: ~.`（截图 1 上部，执行时间 22:08:32）| 确认当前上游 DNS 已变成 `203.0.113.1` |
+| IP 连通层 | `ping -c 2 223.5.5.5` |`2 packets transmitted, 2 received, 0% packet loss, time 1001ms`，`exit=0`| 底层网卡、默认路由与外部 IP 转发正常，排除整机断网 |
+| 解析层 1 | `timeout 10 resolvectl query --type=A` |等待 10 秒无任何返回，被 `timeout` 终止，只输出 `exit=124`| `systemd-resolved` 向上游查询超时失败 |
+| 解析层 2 | `timeout 10 getent hosts` |无 IP 返回，等待 10 秒超时，`exit=124`| 系统标准解析接口（glibc→127.0.0.53）同样失败，且 `/etc/hosts` 中无该域名静态记录 |
+| 应用层 1 | `timeout 10 curl -I http://mirrors.tuna.tsinghua.edu.cn` |等待 10 秒后被超时终止，无任何 HTTP 状态行，`exit=124`| 按域名访问卡在“域名转 IP”阶段，无法进入 TCP 连接与 HTTP 请求 |
+| 应用层 2 | `timeout 10 curl -I http://223.5.5.5` |返回 `HTTP/1.1 404 Not Found`、`Server: nginx/1.22.1`，`exit=0`| 直接按 IP 访问完全跳过 DNS，说明应用层与网络层本身正常 |
 
 **截图 1：DNS 故障状态与分层对照证据。** 在一张图里包含故障状态下的 `resolvectl status`（能看清 `203.0.113.1`）、IP `ping` 成功输出，以及 `resolvectl query` / `getent hosts` 解析失败输出（可以把几段终端输出拼成一张图）。
 
@@ -550,17 +548,16 @@ sudo grep -F 'course-dns-probe' /var/log/syslog | tail -n 10
 
 | 检查项 | 本机实测值 |
 | :--- | :--- |
-| `systemd-resolved` 运行状态 |`active (running)`，服务正常运行|
-| `systemd-resolved` 默认 journal 里有没有逐条记录查询失败 |没有直接打印查询失败记录；日志仅提示 `Using degraded feature set UDP/TCP instead of ... for DNS server 203.0.113.1`，说明 DNS 服务器协商降级，**不直接打印单次查询失败**|
-| `course-dns-probe.timer` 的状态与 `NEXT` 时间 |`active (waiting)`；NEXT：2026-12-03 08:45:00 CST（间隔 30s 执行一次探测）|
-| `/var/log/course-dns.log` 中至少两条连续 `FAIL` 的时间与 `rc` 值 |2026-12-03T08:39:54+08:00 status=FAIL domain=[mirrors.tuna.tsinghua.edu.cn](https://mirrors.tuna.tsinghua.edu.cn) rc=1242026-12-03T08:40:24+08:00 status=FAIL domain=[mirrors.tuna.tsinghua.edu.cn](https://mirrors.tuna.tsinghua.edu.cn) rc=124|
-| `/var/log/syslog` 中查到的一条 `course-dns-probe` 完整原文 |2026-12-03T08:44:07.890334+08:00 user-VMware-Virtual-Platform course-dns-probe: status=FAIL domain=mirrors.tuna.tsinghua.edu.cn rc=124 detail=|
+| `systemd-resolved` 运行状态 |`Active: active (running) since Thu 2026-12-03 22:06:04 CST`，Main PID 21660，`Status: "Processing requests..."`|
+| `systemd-resolved` 默认 journal 里有没有逐条记录查询失败 |没有。`journalctl -b -u systemd-resolved` 里只有服务启停、`ens33: Bus client set DNS server list to: 203.0.113.1`、`Flushed all caches.` 以及 `Using degraded feature set UDP/TCP instead of ... for DNS server 203.0.113.1` 这类状态信息；用 `grep -ci mirrors.tuna` 统计命中 **0 条**，逐条查询失败完全没被记录|
+| `course-dns-probe.timer` 的状态与 `NEXT` 时间 |`Active: active (waiting) since Thu 2026-12-03 22:06:05 CST`；`Trigger: Thu 2026-12-03 22:10:41 CST; 13s left`；`list-timers` 的 `NEXT` 列同一时刻、`LAST` 为 22:10:11、`ACTIVATES` 为 `course-dns-probe.service`|
+| `/var/log/course-dns.log` 中至少两条连续 `FAIL` 的时间与 `rc` 值 |`2026-12-03T22:06:36+08:00 status=FAIL domain=mirrors.tuna.tsinghua.edu.cn rc=124 detail=`；`2026-12-03T22:07:07+08:00 status=FAIL ... rc=124 detail=`；`2026-12-03T22:07:38+08:00 status=FAIL ... rc=124 detail=`（每 31 秒左右一条，故障期间共 16 条 FAIL，其中 22:09:40 那条为 `rc=1`）|
+| `/var/log/syslog` 中查到的一条 `course-dns-probe` 完整原文 |`2026-12-03T22:10:50.147009+08:00 user-VMware-Virtual-Platform course-dns-probe: status=FAIL domain=mirrors.tuna.tsinghua.edu.cn rc=124 detail=`|
 
 **问题 2**：为什么把上游 DNS 设成 `203.0.113.1` 会表现为“等待几秒后超时”，而不是立刻报 `Connection refused`？结合 5.1 和 5.3 节看到的现象，说明为什么平时运维不能只看 `systemd-resolved` 是 `active` 就认为 DNS 没问题。
 
-> 答：(1) `Connection refused` 是**目标 IP 端口可达，但端口上没有服务监听，收到 RST 包**才会立刻返回。而 203.0.113.1 这个 IP 本身可达，只是该 IP 上的 DNS 服务不响应查询报文，主机发出去 DNS UDP 请求后，收不到任何应答包，没有 RST 拒绝报文，于是内核和 resolver 会重试、等待超时，现象就是等待几秒后超时失败。
->(2)`systemd-resolved` 的 `active(running)` 仅代表**服务进程本身正常启动、在运行**，只能说明本地解析代理程序活着，**不代表它配置的上游 DNS 服务器可用、能正常应答域名查询**。
-本次实验中 systemd-resolved 一直处于 active 状态，但上游 DNS 无应答，域名解析持续超时失败。所以运维时不能只检查进程状态，还需要结合探测日志、解析测试、业务访问结果来判断 DNS 服务是否真正可用。
+> 答：(1) `203.0.113.1` 是 RFC 5737 保留的 TEST-NET-3 文档地址，公网上没有主机和 DNS 服务。往它发 UDP 53 查询包时，数据包在半路被丢弃，**既没有应答、也没有 RST 拒绝报文**，`systemd-resolved` 收不到任何明确反馈，只能按重试机制多次重发并逐级降级（journal 中可见 `Using degraded feature set UDP instead of UDP+EDNS0`、`TCP instead of UDP`），一直等到 `timeout` 上限才返回 `rc=124`，表现为“等几秒后超时”。而 `Connection refused` 是目标端口可达但无服务监听、内核立刻回 RST 才会出现的快速失败，二者机制完全不同。
+(2) 5.1 节中 `systemd-resolved` 显示 `active (running)` 只能说明**解析服务进程本身在正常运行、本地 stub 在监听**，并不代表它配置的上游 DNS 可用。5.3 节证明：服务一直 active，但故障期间探针在 `/var/log/course-dns.log` 和 `syslog` 中持续写下 `status=FAIL ... rc=124`，域名解析实际完全失败。而且 `systemd-resolved` 默认 journal 里根本不记录单次查询失败，只看服务状态和自带日志发现不了问题。所以运维时不能只看 `active` 就认为 DNS 正常，必须结合定时探针的结构化日志、实际解析测试结果和业务访问结果综合判断。
 
 **阶段小结**：本机 `/var/log/syslog` 里已经有了连续的失败日志。如果管理很多台机器，一般不会一台台登录上去翻文件，而是在集中日志平台里统一查询和统计。下面进入任务三，到 Grafana 里查看这些记录。
 
@@ -612,11 +609,13 @@ sum(count_over_time({job="syslog"} |= "course-dns-probe" |= "status=FAIL" [5m]))
 
 | 项目 | 实际结果 |
 | :--- | :--- |
-| Grafana 选择的时间范围 |Last 15 minutes（2026-12-03 08:38 ~ 08:53）|
-| 筛选失败记录用的完整 LogQL |`{job="syslog"} \|= "course-dns-probe" \|= "status=FAIL"`|
-| 展开日志看到的 `job`、`filename`、`host` 标签值 |job=`syslog`；filename=`/var/log/syslog`；host=`user-VMware-Virtual-Platform`|
-| Grafana 中查到的一条失败日志完整原文 |2026-12-03T08:54:51.894305+08:00 user-VMware-Virtual-Platform course-dns-probe: status=FAIL domain=mirrors.tuna.tsinghua.edu.cn rc=124 detail=|
-| `count_over_time(... [5m])` 曲线最新点的读数与对应时间 |读数：20；时间：2026-12-03 08:54 左右|
+| Grafana 选择的时间范围 |日志列表用 **Last 15 minutes**（查询时刻 2026-12-03 22:12，覆盖 21:57～22:12）；统计曲线用 **Last 8 minutes**（22:06～22:13，正好覆盖本次注入故障的区间）|
+| 筛选失败记录用的完整 LogQL |`{job="syslog"} \|= "course-dns-probe" \|= "status=FAIL" != "loki[" != "grafana["`|
+| 展开日志看到的 `job`、`filename`、`host` 标签值 |`job=syslog`；`filename=/var/log/syslog`；`host=user-VMware-Virtual-Platform`（另有 `service_name=syslog`、`detected_level=unknown`）|
+| Grafana 中查到的一条失败日志完整原文 |`2026-12-03T22:10:50.147009+08:00 user-VMware-Virtual-Platform course-dns-probe: status=FAIL domain=mirrors.tuna.tsinghua.edu.cn rc=124 detail=`|
+| `count_over_time(... [5m])` 曲线最新点的读数与对应时间 |读数 **10**；时间 2026-12-03 22:12:30 左右（故障已持续约 6 分半，探针每 31 秒一次，5 分钟窗口约 10～11 条，与理论值一致）|
+
+> **说明（LogQL 为什么多了两个 `!=` 条件）**：本机 Loki 和 Grafana 自身的运行日志也会写进 `syslog`，而它们记录“收到的查询语句”时会把查询文本原样带进日志正文。于是 `{job="syslog"} |= "course-dns-probe" |= "status=FAIL"` 会把自己这条查询日志也匹配进来，导致 5 分钟计数被虚增到 20 以上（实测 `sum(count_over_time(...[5m]))` 读数为 25，而探针实际只写了 10 条）。加上 `!= "loki[" != "grafana["` 排除这两个进程的日志后，计数回到 10，与探针每 31 秒一条的节奏完全吻合。这也是集中日志平台里过滤“日志系统自身日志”的一个常见坑。
 
 **截图 2：本机探针日志与集中平台查询证据。** 在一张图里包含本机 `/var/log/course-dns.log` 的连续 `FAIL` 记录、`course-dns-probe.timer` 状态，以及 Grafana Explore 查询 `course-dns-probe` 日志或统计曲线的画面（可以把终端和浏览器拼成一张图，保证看清查询语句、时间范围和结果）。
 
@@ -745,20 +744,17 @@ sudo grep -F 'course-dns-probe' /var/log/syslog | tail -n 5
 
 | 对照项 | 故障期间实测 | 持久修复后实测 |
 | :--- | :--- | :--- |
-| 持久修复起点 `FIX_START` | 不适用 |2026-12-03 09:04:58|
-| 7.1 节临时换成 `223.5.5.5` 后的解析结果 | 不适用 |可以正常解析 [mirrors.tuna.tsinghua.edu.cn](https://mirrors.tuna.tsinghua.edu.cn)|
-| `resolvectl status` 中的 `DNS Servers` |错误 DNS|223.5.5.5|
-| `/etc/systemd/resolved.conf.d/99-course-bad-dns.conf` 是否存在 | 存在 |已删除，不存在|
-| `getent hosts mirrors.tuna.tsinghua.edu.cn` 结果 |解析失败 / 无返回|返回解析 IP：101.6.15.130|
-| 探针日志最新状态（`FAIL` / `OK`）与对应时间 |status=FAIL|status=OK，时间在修复起点之后|
+| 持久修复起点 `FIX_START` | 不适用 |2026-12-03 22:14:30|
+| 7.1 节临时换成 `223.5.5.5` 后的解析结果 | 不适用 |立即恢复：`bfdmirrors.s.tuna.tsinghua.edu.cn IN A 101.6.15.130 -- link: ens33`，`-- Information acquired via protocol DNS in 48.9ms`|
+| `resolvectl status` 中的 `DNS Servers` |`203.0.113.1`|`223.5.5.5`（Global 段已无 `203.0.113.1`，网卡段也不再显示 `DNS Domain: ~.`）|
+| `/etc/systemd/resolved.conf.d/99-course-bad-dns.conf` 是否存在 | 存在（`DNS=203.0.113.1`、`FallbackDNS=` 为空）|不存在（`ls` 该目录为空）|
+| `getent hosts mirrors.tuna.tsinghua.edu.cn` 结果 |超时无返回（`exit=124`）|`2402:f000:1:400::2 bfdmirrors.s.tuna.tsinghua.edu.cn mirrors.tuna.tsinghua.edu.cn`，`exit=0`|
+| 探针日志最新状态（`FAIL` / `OK`）与对应时间 |最后一条 FAIL：`2026-12-03T22:13:46+08:00 status=FAIL ... rc=124 detail=`|`2026-12-03T22:14:17+08:00 status=OK ... IN A 101.6.15.130 -- link: ens33`；手动触发后 `2026-12-03T22:14:55+08:00 status=OK`|
 
 **问题 3**：为什么 7.1 节用 `resolvectl dns` 恢复域名解析之后，还必须继续做 7.2 节的持久修复？如果只删掉了 `99-course-bad-dns.conf` 文件，却没有执行 `resolvectl revert` 和重启/清缓存，可能会留下什么问题？
 
-> 答：(1). `resolvectl dns` 属于**临时生效**，只修改内存里网卡的 DNS 配置，不会写入磁盘配置文件；一旦虚拟机重启、网卡重连，配置就会失效，故障复现。而持久修复是删除错误配置文件、还原网卡原始 DNS 配置，保证重启后依然正常。
->(2). 只删配置文件、不执行 `resolvectl revert`、不重启 `systemd-resolved`、不清缓存：
-   >- systemd-resolved 进程**内存里仍然保留旧的错误 DNS 配置、DNS 缓存**，不会自动感知配置文件被删除；
-   >- 域名解析依然走错误 DNS，或者命中旧缓存，解析异常依旧存在；
-   >- 探针程序仍然会持续拿到失败结果，日志还是 `status=FAIL`，修复不生效。
+> 答：(1) `resolvectl dns` 只修改 `systemd-resolved` **内存里的运行时配置**，不写入磁盘配置文件；一旦服务重启、网卡重连或虚拟机重启，配置就会失效，故障会复现。而磁盘上的 `/etc/systemd/resolved.conf.d/99-course-bad-dns.conf` 仍写着 `DNS=203.0.113.1`，重启后必然重新生效。因此必须删除该配置文件做持久修复，保证重启后依然正常。
+(2) 如果只删配置文件、不执行 `resolvectl revert '$IFACE'`、不重启 `systemd-resolved`、不清缓存：① `systemd-resolved` 进程内存里仍保留旧的 `203.0.113.1` 配置和此前的失败/降级状态，不会自动感知文件被删；② 网卡上手动设置的 DNS 与 `~.` 路由域仍然存在，查询继续走错误 DNS；③ 旧缓存可能命中失败结果，域名解析依旧异常；④ 探针会持续拿到失败结果，日志仍是 `status=FAIL`，修复看起来没有生效。只有“删配置 + revert + 重启服务 + 清缓存”一起做，并看到探针日志从 `FAIL` 变 `OK`，才算真正恢复。
 
 **截图 3：持久修复与探针恢复证据。** 在一张图里包含持久修复后的 `resolvectl status "$IFACE"`、`resolvectl query` 与 `getent hosts` 成功输出，以及 `/var/log/course-dns.log` 里变成 `status=OK` 的记录（可以拼图）。
 
@@ -788,8 +784,24 @@ systemctl is-active course-dns-probe.timer
 **实验记录 6：清理结果**
 
 > `restore.sh` 的主要输出内容：
+> ```
+> [Lab12] 已删除实验新建的 /etc/systemd/resolved.conf.d/99-course-bad-dns.conf
+> [Lab12] 已删除实验新建的 /usr/local/bin/course-dns-probe.sh
+> [Lab12] 已删除实验新建的 /etc/systemd/system/course-dns-probe.service
+> [Lab12] 已删除实验新建的 /etc/systemd/system/course-dns-probe.timer
+> [Lab12] 已停止并移除 course-dns-probe 定时器与服务，已还原链路 DNS 与 drop-in 配置。
+> [Lab12] 保留 /var/log/course-dns.log、journal、syslog 及 Loki 中的历史记录。
+> ```
 >
 > 清理后 `course-dns-probe.timer` 的状态与当前网卡的上游 DNS：
+> ```
+> $ systemctl is-active course-dns-probe.timer
+> inactive
+> $ resolvectl status ens33
+> Link 2 (ens33)
+>     Current Scopes: DNS
+>          DNS Servers: 223.5.5.5
+> ```
 
 **阶段小结**：实操和环境清理已经全部完成。最后进入任务五，把实验记录 1～5 里的关键时间和结果串起来，整理成完整的故障记录。
 
@@ -805,10 +817,10 @@ systemctl is-active course-dns-probe.timer
 
 | 顺序 | 实际时刻 | 证据来源 | 关键实测内容（保留具体 IP、状态或退出码） |
 | :--- | :--- | :--- | :--- |
-| 1 | （基线检查时间，早于 08:26:39） | 基线检查（实验记录 1） | 故障前正常上游 DNS 地址：223.5.5.5；目标域名`mirrors.tuna.tsinghua.edu.cn`正常解析 IPv4：101.6.15.130|
-| 2 | 2026-12-03 08:26:39| `setup.sh` / 分层测试（实验记录 2） | 上游 DNS 变成 203.0.113.1；ping 223.5.5.5 成功，域名解析 exit=124，域名 curl 失败 exit=6 |
-| 3 | 2026-12-03 08:39:54 ~ 08:54 左右 | `/var/log/course-dns.log` 与 Loki（实验记录 3、4） |探针每 30 秒记录 status=FAIL，rc=124；Loki count_over_time [5m] 读数 20|
-| 4 | 2026-12-03 09:04:58 之后第一条 OK 时间 | 持久修复与探针日志（实验记录 5） | 删掉错误配置并还原网卡后，上游恢复 223.5.5.5，探针日志变成 status=OK|
+| 1 | 2026-12-03 21:43:03（实验准备阶段，早于 `START`） | 基线检查（实验记录 1） | 上游 DNS 正常为 `223.5.5.5`；`mirrors.tuna.tsinghua.edu.cn` 解析出 `101.6.15.130`（CNAME→`bfdmirrors.s.tuna.tsinghua.edu.cn`，67.6ms）；`ping -c 2 223.5.5.5` 2 发 2 收、0% 丢包 |
+| 2 | 2026-12-03 22:06:03（`START`，首次探测 22:06:05） | `setup.sh` / 分层测试（实验记录 2） | 上游 DNS 变成 `203.0.113.1`（Global 与 ens33 一致、`FallbackDNS=` 为空）；`ping 223.5.5.5` `exit=0` 成功，`resolvectl query`/`getent hosts`/域名 `curl` 全部超时 `exit=124`，按 IP `curl` 返回 `HTTP/1.1 404` `exit=0` |
+| 3 | 2026-12-03 22:06:05 ~ 22:13:46 | `/var/log/course-dns.log`、`syslog` 与 Loki（实验记录 3、4） | 探针每 31 秒一条 `status=FAIL`，共 16 条（22:06:36、22:07:07、22:07:38 … 22:13:46），基本为 `rc=124`，22:09:40 为 `rc=1`；Loki `sum(count_over_time(...[5m]))` 最新读数 **10** |
+| 4 | 2026-12-03 22:14:17（首条 OK）/ 22:14:55（持久修复后最新 OK） | 持久修复与探针日志（实验记录 5） | 22:14:13 临时换 `223.5.5.5` 后立即解析出 `101.6.15.130`；`FIX_START=22:14:30`，删 drop-in + `resolvectl revert` + 重启服务 + 清缓存后 `DNS Servers: 223.5.5.5`，探针日志变 `status=OK` |
 
 ### 8.2 使用 4W1R 概括本次故障
 
@@ -816,11 +828,11 @@ systemctl is-active course-dns-probe.timer
 
 | 4W1R | 填写说明 | 根据本人实测证据填写 |
 | :--- | :--- | :--- |
-| **When（时间）** | 从注入故障到持久修复恢复的实际时间范围 |从故障注入时刻，至 2026-12-03 09:05:37 探针恢复 OK|
-| **Where（位置）** | 虚拟机主机名、默认路由网卡名，以及涉及的服务 `systemd-resolved` |网卡 ens33，服务 systemd-resolved，本机虚拟机|
-| **Who（主体）** | 修改配置的脚本/配置文件，以及持续检测写日志的 `course-dns-probe` |写日志的 course-dns-probe故障由配置文件`/etc/systemd/resolved.conf.d/99-course-bad-dns.conf`引入；course-dns-probe 定时探测并输出日志|
-| **What（经过）** | 上游 DNS 被改成无响应的保留地址 `203.0.113.1` 且清空了备用 DNS，导致查询超时 |systemd-resolved 加载错误配置，上游 DNS 指向 203.0.113.1；IP 层连通正常，DNS 解析请求超时，域名无法解析|
-| **Result（结果）** | IP 层连通正常但域名解析失败；探针连续记录 `status=FAIL`，持久修复后变回 `status=OK` |ping IP 正常，`resolvectl query`、`getent hosts`域名解析失败；持久修复删除错误配置、还原网卡 DNS 后，域名解析恢复，探针返回 status=OK|
+| **When（时间）** | 从注入故障到持久修复恢复的实际时间范围 |注入 2026-12-03 22:06:03（START）→ 22:14:17 首条 `status=OK`，故障持续约 8 分 14 秒；持久修复 `FIX_START=22:14:30`，22:14:55 确认探针持续 OK|
+| **Where（位置）** | 虚拟机主机名、默认路由网卡名，以及涉及的服务 `systemd-resolved` |主机名 `user-VMware-Virtual-Platform`；默认路由网卡 `ens33`（`default via 192.168.165.2`）；服务 `systemd-resolved`（`/etc/resolv.conf` → `127.0.0.53`，`Main PID 21660`）；日志 `/var/log/course-dns.log`、`/var/log/syslog` 及 Loki/Grafana|
+| **Who（主体）** | 修改配置的脚本/配置文件，以及持续检测写日志的 `course-dns-probe` |`~/Lab12/setup.sh` 写入 `/etc/systemd/resolved.conf.d/99-course-bad-dns.conf`（`DNS=203.0.113.1`、`FallbackDNS=`）并执行 `resolvectl dns ens33 203.0.113.1`；`course-dns-probe.timer` 每 30 秒触发 `/usr/local/bin/course-dns-probe.sh` 查询并写日志|
+| **What（经过）** | 上游 DNS 被改成无响应的保留地址 `203.0.113.1` 且清空了备用 DNS，导致查询超时 |`setup.sh` 把全局与网卡上游 DNS 都指向 `203.0.113.1`、`FallbackDNS=` 留空、`DNS Domain: ~.`；UDP 53 查询包被丢弃、无应答也无 RST，`resolvectl query`/`getent`/域名 `curl` 全部等到 10 秒超时（`exit=124`），journal 出现 `Using degraded feature set UDP/TCP ... for DNS server 203.0.113.1`|
+| **Result（结果）** | IP 层连通正常但域名解析失败；探针连续记录 `status=FAIL`，持久修复后变回 `status=OK` |`ping 223.5.5.5` 2 发 2 收 0% 丢包、`curl -I http://223.5.5.5` 返回 `HTTP/1.1 404`（`exit=0`），排除整机断网，问题锁定 DNS 解析层；探针连续 16 条 `status=FAIL`，Loki 5 分钟计数 10；删配置 + `resolvectl revert` + 重启清缓存后上游回到 `223.5.5.5`，域名解析出 `101.6.15.130`，探针变 `status=OK` 并在 Grafana 中可查|
 
 ### 8.3 实验结论与监控建议
 
@@ -838,10 +850,8 @@ systemctl is-active course-dns-probe.timer
 
 **实验结论与监控建议**
 
-> 答：本次故障发生在**DNS 解析层**。通过两组对比测试排除整机断网：① `ping 223.5.5.5` 可以通，证明底层网络、路由可达；② 直接 IP 访问正常，但域名解析、域名 curl 全部失败，说明网络链路没问题，问题锁定在 DNS 解析环节。
-生产环境监控 DNS：
-采集指标：DNS 解析成功率、单次解析耗时、`systemd-resolved`服务状态；采集日志：syslog、探针日志（status 标记）、resolved 运行日志。
-告警规则：连续多次域名探测返回 FAIL、解析超时持续超过阈值、DNS 服务异常退出时触发告警。
+> 答：本次故障发生在 **DNS 解析层**，既不是整机断网，也不是目标网站宕机。用两组对比测试排除了“整机断网”：① 同一个工具 `ping`，直接填 IP（`ping -c 2 223.5.5.5`）时 2 发 2 收、0% 丢包、`exit=0`，说明网卡、默认路由（`default via 192.168.165.2 dev ens33`）和网关转发这条底层通路完全正常；② 同一个 `curl`，直接填 IP（`curl -I http://223.5.5.5`）能进入 HTTP 阶段并返回 `HTTP/1.1 404 Not Found`、`exit=0`，而填域名（`curl -I http://mirrors.tuna.tsinghua.edu.cn`）卡在域名解析阶段等到 10 秒超时、`exit=124`，`resolvectl query` 与 `getent hosts` 同样是 `exit=124`。IP 通、域名不通，同时 `resolvectl status` 显示上游已被改成 `203.0.113.1`，问题就锁定在 DNS 解析层。修复时先用 `resolvectl dns ens33 223.5.5.5` 临时验证——解析立刻恢复（`101.6.15.130`，48.9ms），说明判断准确；再删掉 `/etc/systemd/resolved.conf.d/99-course-bad-dns.conf`、执行 `resolvectl revert` 并重启服务、清缓存做持久修复，探针日志从连续 16 条 `status=FAIL` 变回 `status=OK`，形成完整闭环。
+> 生产环境监控 DNS 可用性，建议：① **指标**——定时探针的解析成功率/失败次数、单次解析耗时（本次正常 48.9～76.4ms，故障时直接 8 秒超时）、`systemd-resolved` 服务状态与 `degraded feature set` 降级事件；② **日志**——探针的结构化 `status=FAIL/OK domain=... rc=... detail=...` 记录，由 Alloy 从 `/var/log/syslog` 采集进 Loki，并与业务侧域名访问失败日志对照；③ **告警规则**——用 `sum(count_over_time({job="syslog"} |= "course-dns-probe" |= "status=FAIL" != "loki[" != "grafana[" [5m]))` 统计，过去 5 分钟失败 ≥ 3 次即告警（本次故障 5 分钟计数达到 10，灵敏度足够），同时监控 `systemd-resolved` 异常退出与解析耗时连续超阈值。运维上还要注意两点：一是 `systemd-resolved` 显示 `active (running)`、`/etc/resolv.conf` 始终写着 `127.0.0.53`，两者都不能证明上游 DNS 可用，必须靠探针这类“端到端解析结果”判断；二是本次实测发现 Loki/Grafana 自身的运行日志也会写进 `syslog`，其正文带着执行过的查询语句，导致 `|= "status=FAIL"` 把查询日志本身也匹配进来、5 分钟计数被虚增到 25（真实值 10），所以统计类查询必须排除日志系统自身的进程日志。
 
 ---
 
@@ -849,12 +859,12 @@ systemctl is-active course-dns-probe.timer
 
 提交前请逐项核对：
 
-- [ ] 完整保留了模板原有的标题、说明、表格和图片链接，没有删减章节结构。
-- [ ] 实验记录 1～6、问题 1～3、时间线表、4W1R 表和实验结论都已按本人实测结果填写完整。
-- [ ] 分层测试记录里写清了具体的返回提示和 `exit=` 退出码。
-- [ ] 探针日志里既有故障阶段的连续 `status=FAIL`，也有修复后的 `status=OK`。
-- [ ] 已经运行 `restore.sh` 停掉了后台探针，虚拟机现在能正常解析域名。
-- [ ] `imgs/` 下的三张截图文件名一致、文字清晰，在报告预览里都能正常显示。
+- [x] 完整保留了模板原有的标题、说明、表格和图片链接，没有删减章节结构。
+- [x] 实验记录 1～6、问题 1～3、时间线表、4W1R 表和实验结论都已按本人实测结果填写完整。
+- [x] 分层测试记录里写清了具体的返回提示和 `exit=` 退出码。
+- [x] 探针日志里既有故障阶段的连续 `status=FAIL`，也有修复后的 `status=OK`。
+- [x] 已经运行 `restore.sh` 停掉了后台探针，虚拟机现在能正常解析域名。
+- [x] `imgs/` 下的三张截图文件名一致、文字清晰，在报告预览里都能正常显示。
 
 ---
 
